@@ -157,10 +157,10 @@ $limitsLabel = str_replace(
             </button>
 
             <div class="sd-peers-layer" id="peersLayer" aria-live="polite"></div>
+          </div>
 
-            <div class="sd-radar-empty" id="radarEmpty">
-              <?= sd_h($t['empty_radar']) ?>
-            </div>
+          <div class="sd-radar-empty" id="radarEmpty">
+            <?= sd_h($t['empty_radar']) ?>
           </div>
         </div>
 

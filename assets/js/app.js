@@ -873,6 +873,118 @@
     dom.beamLayer.innerHTML = `<line class="sd-beam-line" x1="50%" y1="50%" x2="${x}" y2="${y}" />`;
   };
 
+  const getMobilePeerPosition = (peer, pin, width, height, centerX, centerY, layerRect, placedPeers) => {
+    const bubble = pin.querySelector('.sd-peer-bubble');
+    const label = pin.querySelector('.sd-peer-name');
+    const peerWidth = Math.max(pin.offsetWidth, label.offsetWidth);
+    const peerHeight = pin.offsetHeight;
+    const labelGap = parseFloat(getComputedStyle(label).marginTop) || 0;
+    const peerBounds = (x, y) => ({
+      left: x - peerWidth / 2,
+      right: x + peerWidth / 2,
+      top: y - peerHeight / 2,
+      bottom: y + peerHeight / 2 + labelGap + label.offsetHeight,
+    });
+    const localRect = (element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        left: rect.left - layerRect.left,
+        right: rect.right - layerRect.left,
+        top: rect.top - layerRect.top,
+        bottom: rect.bottom - layerRect.top,
+      };
+    };
+    const overlaps = (a, b, gap) => (
+      a.left < b.right + gap
+      && a.right + gap > b.left
+      && a.top < b.bottom + gap
+      && a.bottom + gap > b.top
+    );
+    const centerBounds = [
+      localRect(dom.selfAvatar),
+      localRect(dom.selfNode.querySelector('.sd-node-label')),
+    ];
+    const centerOrbRadius = dom.selfAvatar.offsetWidth / 2;
+    const peerOrbRadius = bubble.offsetWidth / 2;
+    const minimumRadius = centerOrbRadius + peerOrbRadius + 24;
+    const maximumRadius = Math.min(width, height) * 0.42;
+    const seedUnit = (salt) => hashString(`${peer.id}:${salt}`) / 0x100000000;
+    const initialAngle = seedUnit('mobile-angle') * Math.PI * 2;
+
+    for (let attempt = 0; attempt < 192; attempt++) {
+      const angle = attempt === 0
+        ? initialAngle
+        : seedUnit(`mobile-angle-${attempt}`) * Math.PI * 2;
+      const radius = minimumRadius + seedUnit(`mobile-radius-${attempt}`) * (maximumRadius - minimumRadius);
+      const x = centerX + Math.cos(angle) * radius;
+      const y = centerY + Math.sin(angle) * radius;
+      const bounds = peerBounds(x, y);
+
+      if (bounds.left < 0 || bounds.top < 0 || bounds.right > width || bounds.bottom > height) continue;
+      if (centerBounds.some((center) => overlaps(bounds, center, 6))) continue;
+      if (placedPeers.some((other) => overlaps(bounds, other, 18))) continue;
+
+      return { x, y, bounds };
+    }
+
+    return null;
+  };
+
+  const positionPeerPins = () => {
+    if (!dom.radarStage) return;
+    const stageRect = dom.radarStage.getBoundingClientRect();
+    const layerRect = dom.peersLayer.getBoundingClientRect();
+    const { width, height } = layerRect;
+    if (!width || !height) return;
+
+    const mobile = window.matchMedia('(max-width: 768px)').matches;
+    const peers = Array.from(peersMap.values());
+    const positionOrder = mobile
+      ? peers.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      : peers;
+    const count = peers.length;
+    const centerX = stageRect.left + stageRect.width / 2 - layerRect.left;
+    const centerY = stageRect.top + stageRect.height / 2 - layerRect.top;
+
+    const placedMobilePeers = [];
+    positionOrder.forEach((peer, index) => {
+      const pin = dom.peersLayer.querySelector(`[data-peer-id="${CSS.escape(peer.id)}"]`);
+      if (!pin) return;
+
+      let x;
+      let y;
+      if (mobile) {
+        pin.classList.add('radar-peer--mobile');
+        const position = getMobilePeerPosition(peer, pin, width, height, centerX, centerY, layerRect, placedMobilePeers);
+        if (!position) {
+          pin.style.visibility = 'hidden';
+          return;
+        }
+        pin.style.visibility = '';
+        x = position.x;
+        y = position.y;
+        placedMobilePeers.push(position.bounds);
+      } else {
+        pin.classList.remove('radar-peer--mobile');
+        pin.style.visibility = '';
+        const innerCap = 5;
+        const onInner = index < innerCap;
+        const ringIdx = onInner ? index : index - innerCap;
+        const ringCount = onInner ? Math.min(count, innerCap) : Math.max(1, count - innerCap);
+        const radiusPct = onInner ? 30 : 42;
+        const baseAngle = onInner ? -Math.PI / 2 : -Math.PI / 2 + Math.PI / ringCount;
+        const angle = baseAngle + (2 * Math.PI * ringIdx) / ringCount;
+        const leftPct = Math.max(12, Math.min(88, 50 + Math.cos(angle) * radiusPct * 1.08));
+        const topPct = Math.max(14, Math.min(86, 50 + Math.sin(angle) * radiusPct * 0.92));
+        x = width * leftPct / 100;
+        y = height * topPct / 100;
+      }
+
+      pin.style.left = (x / width * 100).toFixed(2) + '%';
+      pin.style.top = (y / height * 100).toFixed(2) + '%';
+    });
+  };
+
   const renderPeers = (peers) => {
     const incomingIds = new Set(peers.map((p) => p.id));
 
@@ -917,20 +1029,6 @@
         dom.peersLayer.appendChild(pin);
       }
 
-      // Arrange pins evenly on inner (<=5) and outer (>5) concentric rings
-      const innerCap = 5;
-      const onInner = index < innerCap;
-      const ringIdx = onInner ? index : index - innerCap;
-      const ringCount = onInner ? Math.min(count, innerCap) : Math.max(1, count - innerCap);
-      const radiusPct = onInner ? 30 : 42;
-      const baseAngle = onInner ? -Math.PI / 2 : -Math.PI / 2 + Math.PI / ringCount;
-      const angle = baseAngle + (2 * Math.PI * ringIdx) / ringCount;
-
-      const leftPct = 50 + Math.cos(angle) * radiusPct * 1.08;
-      const topPct = 50 + Math.sin(angle) * radiusPct * 0.92;
-
-      pin.style.left = Math.max(12, Math.min(88, leftPct)).toFixed(2) + '%';
-      pin.style.top = Math.max(14, Math.min(86, topPct)).toFixed(2) + '%';
       pin.classList.toggle('is-selected', selectedPeerId === peer.id);
       pin.setAttribute('aria-label', tr('send_to', { name: peer.name }));
       pin.title = peer.name + (peer.sameNetwork ? ' · ' + tr('same_network') : '');
@@ -945,12 +1043,27 @@
       `;
     });
 
+    positionPeerPins();
+
     if (activeSend && activeSend.to) {
       updateConnectionBeam(activeSend.to);
     } else if (activeRecv && activeRecv.from) {
       updateConnectionBeam(activeRecv.from);
     }
   };
+
+  let radarPositionFrame = 0;
+  const scheduleRadarReposition = () => {
+    if (radarPositionFrame) cancelAnimationFrame(radarPositionFrame);
+    radarPositionFrame = requestAnimationFrame(() => {
+      radarPositionFrame = 0;
+      positionPeerPins();
+      if (activeSend && activeSend.to) updateConnectionBeam(activeSend.to);
+      else if (activeRecv && activeRecv.from) updateConnectionBeam(activeRecv.from);
+    });
+  };
+  window.addEventListener('resize', scheduleRadarReposition);
+  window.addEventListener('orientationchange', scheduleRadarReposition);
 
   const escapeHtml = (str) => {
     const div = document.createElement('div');
