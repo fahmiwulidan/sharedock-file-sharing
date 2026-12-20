@@ -451,7 +451,7 @@ $limitsLabel = str_replace(
   </div>
 
   <footer class="sd-footer">
-    <p>&copy; 2023 Fahmi Wulidan. All Rights Reserved.</p>
+    <p>&copy; 2026 Fahmi Wulidan. All Rights Reserved.</p>
   </footer>
 
   <script>

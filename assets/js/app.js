@@ -401,6 +401,15 @@
     }
     return str;
   };
+  const relaySwitchStatus = () => {
+    const language = document.documentElement.lang || 'id';
+    const labels = {
+      id: 'Mengalihkan ke jalur server...',
+      en: 'Switching to server relay...',
+      zh: '正在切换到服务器中继...',
+    };
+    return labels[language] || tr('status_switching_relay');
+  };
 
   const formatBytes = (bytes) => {
     if (!Number.isFinite(bytes) || bytes < 1024) return Math.max(0, bytes || 0) + ' B';
@@ -545,20 +554,22 @@
   const detectDeviceProfile = () => {
     const ua = navigator.userAgent || '';
     const isTouchMac = /Macintosh/i.test(ua) && navigator.maxTouchPoints > 1;
-    if (/iPhone/i.test(ua)) return { defaultName: 'iPhone', deviceType: 'phone', isMobile: true };
-    if (/iPad/i.test(ua) || isTouchMac) return { defaultName: 'iPad', deviceType: 'tablet', isMobile: true };
+    const isIOS = /iPhone|iPad|iPod/i.test(ua) || isTouchMac;
+    if (/iPhone|iPod/i.test(ua)) return { defaultName: 'iPhone', deviceType: 'phone', isMobile: true, isIOS: true };
+    if (/iPad/i.test(ua) || isTouchMac) return { defaultName: 'iPad', deviceType: 'tablet', isMobile: true, isIOS: true };
     if (/Android/i.test(ua)) {
       const isTab = !/Mobile/i.test(ua);
       return {
         defaultName: isTab ? 'Android Tablet' : 'Android Phone',
         deviceType: isTab ? 'tablet' : 'phone',
         isMobile: true,
+        isIOS: false,
       };
     }
-    if (/Mac OS X/i.test(ua)) return { defaultName: 'Mac', deviceType: 'laptop', isMobile: false };
-    if (/Windows/i.test(ua)) return { defaultName: 'Windows PC', deviceType: 'desktop', isMobile: false };
-    if (/Linux/i.test(ua)) return { defaultName: 'Linux PC', deviceType: 'desktop', isMobile: false };
-    return { defaultName: 'Browser', deviceType: 'desktop', isMobile: false };
+    if (/Mac OS X/i.test(ua)) return { defaultName: 'Mac', deviceType: 'laptop', isMobile: false, isIOS };
+    if (/Windows/i.test(ua)) return { defaultName: 'Windows PC', deviceType: 'desktop', isMobile: false, isIOS: false };
+    if (/Linux/i.test(ua)) return { defaultName: 'Linux PC', deviceType: 'desktop', isMobile: false, isIOS: false };
+    return { defaultName: 'Browser', deviceType: 'desktop', isMobile: false, isIOS: false };
   };
 
   const DEVICE_ICON_SVG = {
@@ -1375,11 +1386,28 @@
     if (channelLabel) dom.p2pChannelTag.textContent = channelLabel;
   };
 
+  const startSendStallWatchdog = (s) => {
+    clearInterval(s.stallTimer);
+    s.lastProgressAt = Date.now();
+    const stallLimit = profile.isIOS || s.remoteIsIOS ? 3000 : 4000;
+    s.stallTimer = setInterval(() => {
+      if (activeSend !== s || s.cancelled || s.mode === 'relay') {
+        clearInterval(s.stallTimer);
+        return;
+      }
+      if (Date.now() - s.lastProgressAt >= stallLimit) {
+        clearInterval(s.stallTimer);
+        startRelayFallbackUpload(s);
+      }
+    }, 500);
+  };
+
   const cleanupActiveSend = (resetUiDelay = 0) => {
     if (!activeSend) return;
     const s = activeSend;
     clearTimeout(s.acceptTimer);
     clearTimeout(s.iceTimer);
+    clearInterval(s.stallTimer);
     try { if (s.dc) s.dc.close(); } catch {}
     try { if (s.pc) s.pc.close(); } catch {}
     activeSend = null;
@@ -1420,6 +1448,7 @@
       relaySession,
       to: peer.id,
       toName: peer.name,
+      remoteIsIOS: false,
       files,
       totalBytes,
       bytesSent: 0,
@@ -1429,6 +1458,8 @@
       dc: null,
       acceptTimer: null,
       iceTimer: null,
+      stallTimer: null,
+      lastProgressAt: Date.now(),
     };
 
     dom.p2pSendBtn.disabled = true;
@@ -1447,6 +1478,7 @@
       await postSignal(peer.id, 'transfer-request', transferId, {
         files: files.map((f) => ({ name: f.name, size: f.size, type: f.type || 'application/octet-stream' })),
         totalBytes,
+        senderIsIOS: profile.isIOS,
       });
 
       // 60-second timeout if receiver never accepts/declines
@@ -1482,6 +1514,16 @@
   const onSenderAccepted = async (ev) => {
     if (!activeSend || activeSend.transferId !== ev.transferId || activeSend.cancelled) return;
     const s = activeSend;
+    const acceptPayload = ev.payload || {};
+    s.remoteIsIOS = Boolean(acceptPayload.receiverIsIOS);
+    if (s.mode === 'relay') return;
+    if (acceptPayload.useRelay || profile.isIOS || s.remoteIsIOS) {
+      clearTimeout(s.acceptTimer);
+      setSendProgress(0, 0, s.totalBytes, relaySwitchStatus(), tr('channel_relay'));
+      await startRelayFallbackUpload(s);
+      return;
+    }
+    if (s.mode !== 'pending') return;
     clearTimeout(s.acceptTimer);
 
     if (typeof RTCPeerConnection === 'undefined') {
@@ -1490,6 +1532,7 @@
     }
 
     setSendProgress(0, 0, s.totalBytes, tr('status_connecting_p2p'), tr('channel_p2p'));
+    startSendStallWatchdog(s);
 
     const pc = new RTCPeerConnection({ iceServers: CFG.iceServers || [] });
     s.pc = pc;
@@ -1499,7 +1542,7 @@
     dc.bufferedAmountLowThreshold = 65536;
     s.dc = dc;
 
-    // If ICE fails to establish a DataChannel within 8s, switch to server relay fallback.
+    // Keep an ICE timeout as a backstop in addition to the byte-progress watchdog.
     s.iceTimer = setTimeout(() => {
       if (activeSend === s && !s.cancelled && s.mode === 'pending') {
         startRelayFallbackUpload(s);
@@ -1514,7 +1557,7 @@
 
     pc.oniceconnectionstatechange = () => {
       if (activeSend !== s || s.cancelled) return;
-      if (pc.iceConnectionState === 'failed' && s.mode === 'pending') {
+      if (['failed', 'closed'].includes(pc.iceConnectionState) && s.mode !== 'relay') {
         startRelayFallbackUpload(s);
       }
     };
@@ -1523,6 +1566,7 @@
       if (activeSend !== s || s.cancelled || s.mode !== 'pending') return;
       clearTimeout(s.iceTimer);
       s.mode = 'p2p';
+      s.lastProgressAt = Date.now();
       sendFilesOverDataChannel(s);
     };
 
@@ -1600,6 +1644,7 @@
           dc.send(buf);
           offset += buf.byteLength;
           s.bytesSent += buf.byteLength;
+          s.lastProgressAt = Date.now();
           const pct = s.totalBytes > 0 ? (s.bytesSent / s.totalBytes) * 100 : 100;
           setSendProgress(pct, s.bytesSent, s.totalBytes, tr('status_sending_p2p'), tr('channel_p2p'));
         }
@@ -1614,7 +1659,7 @@
       postSignal(s.to, 'transfer-complete', s.transferId, {}).catch(() => {});
       cleanupActiveSend(2800);
     } catch (err) {
-      if (!s.cancelled) {
+      if (!s.cancelled && s.mode === 'p2p') {
         showToast(tr('status_failed', { reason: err.message }), 'error');
         cleanupActiveSend(0);
       }
@@ -1626,6 +1671,7 @@
     if (s.mode === 'relay' || s.cancelled) return;
     s.mode = 'relay';
     clearTimeout(s.iceTimer);
+    clearInterval(s.stallTimer);
     try { if (s.dc) s.dc.close(); } catch {}
     try { if (s.pc) s.pc.close(); } catch {}
     s.dc = null;
@@ -1638,8 +1684,8 @@
       return;
     }
 
-    showToast(tr('status_switching_relay'), 'warn', 3200);
-    setSendProgress(0, 0, s.totalBytes, tr('status_uploading_relay'), tr('channel_relay'));
+    showToast(relaySwitchStatus(), 'info', 3200);
+    setSendProgress(0, 0, s.totalBytes, relaySwitchStatus(), tr('channel_relay'));
 
     const chunkSize = CFG.maxRelayChunkSize || 1024 * 1024;
     const manifest = s.files.map((f) => ({
@@ -1668,6 +1714,7 @@
       }
 
       let uploaded = 0;
+      setSendProgress(0, uploaded, s.totalBytes, tr('status_uploading_relay'), tr('channel_relay'));
       for (let fIdx = 0; fIdx < s.files.length; fIdx++) {
         const file = s.files[fIdx];
         const totalChunks = manifest[fIdx].totalChunks;
@@ -1728,6 +1775,40 @@
     if (channelLabel) dom.incomingChannelTag.textContent = channelLabel;
   };
 
+  const requestRelayFromSender = (r) => {
+    if (activeRecv !== r || r.relayRequested) return;
+    r.relayRequested = true;
+    r.mode = 'relay-pending';
+    clearInterval(r.stallTimer);
+    setRecvProgress(r.totalBytes > 0 ? (r.receivedBytes / r.totalBytes) * 100 : 0, r.receivedBytes, r.totalBytes, relaySwitchStatus(), tr('channel_relay'));
+    try { if (r.dc) r.dc.close(); } catch {}
+    try { if (r.pc) r.pc.close(); } catch {}
+    r.dc = null;
+    r.pc = null;
+    postSignal(r.from, 'transfer-accept', r.transferId, {
+      useRelay: true,
+      receiverIsIOS: profile.isIOS,
+    }).catch((error) => {
+      if (activeRecv === r) {
+        showToast(tr('status_failed', { reason: error.message }), 'error');
+        cleanupActiveRecv(0);
+      }
+    });
+  };
+
+  const startRecvStallWatchdog = (r) => {
+    clearInterval(r.stallTimer);
+    r.lastProgressAt = Date.now();
+    const stallLimit = profile.isIOS || r.remoteIsIOS ? 3000 : 4000;
+    r.stallTimer = setInterval(() => {
+      if (activeRecv !== r || !r.accepted || r.mode === 'relay' || r.mode === 'relay-pending') {
+        clearInterval(r.stallTimer);
+        return;
+      }
+      if (Date.now() - r.lastProgressAt >= stallLimit) requestRelayFromSender(r);
+    }, 500);
+  };
+
   const saveReceivedBlob = async (blob, filename) => {
     // Use File System Access API when supported, with automatic fallback to <a download>
     if (typeof window.showSaveFilePicker === 'function') {
@@ -1760,6 +1841,7 @@
     if (!activeRecv) return;
     const r = activeRecv;
     clearInterval(r.countdownInterval);
+    clearInterval(r.stallTimer);
     try { if (r.dc) r.dc.close(); } catch {}
     try { if (r.pc) r.pc.close(); } catch {}
     activeRecv = null;
@@ -1801,6 +1883,11 @@
       from: ev.from,
       fromName: ev.fromName || 'Device',
       fromType: ev.fromType || 'desktop',
+      remoteIsIOS: Boolean(ev.payload?.senderIsIOS),
+      relayRequested: false,
+      mode: 'pending',
+      lastProgressAt: Date.now(),
+      stallTimer: null,
       files,
       totalBytes,
       receivedBytes: 0,
@@ -1877,16 +1964,23 @@
     dom.incomingCountdownWrap.hidden = true;
     dom.incomingProgressWrap.hidden = false;
     dom.incomingCloseBtn.hidden = false;
-    setRecvProgress(0, 0, r.totalBytes, tr('status_connecting_p2p'), tr('channel_p2p'));
+    const preferRelay = profile.isIOS || r.remoteIsIOS;
+    r.relayRequested = preferRelay;
+    r.mode = preferRelay ? 'relay-pending' : 'pending';
+    setRecvProgress(0, 0, r.totalBytes, preferRelay ? relaySwitchStatus() : tr('status_connecting_p2p'), preferRelay ? tr('channel_relay') : tr('channel_p2p'));
     updateConnectionBeam(r.from);
     acquireWakeLock();
+    if (!preferRelay) startRecvStallWatchdog(r);
 
     if (profile.isMobile) {
       showToast(tr('mobile_tab_warning'), 'warn', 4500);
     }
 
     try {
-      await postSignal(r.from, 'transfer-accept', r.transferId, {});
+      await postSignal(r.from, 'transfer-accept', r.transferId, {
+        useRelay: preferRelay,
+        receiverIsIOS: profile.isIOS,
+      });
     } catch (err) {
       showToast(tr('status_failed', { reason: err.message }), 'error');
       cleanupActiveRecv(0);
@@ -1897,10 +1991,22 @@
   const onWebRtcOffer = async (ev) => {
     if (!activeRecv || activeRecv.transferId !== ev.transferId || !activeRecv.accepted) return;
     const r = activeRecv;
-    if (typeof RTCPeerConnection === 'undefined') return;
+    if (r.relayRequested || profile.isIOS || r.remoteIsIOS) {
+      requestRelayFromSender(r);
+      return;
+    }
+    if (typeof RTCPeerConnection === 'undefined') {
+      requestRelayFromSender(r);
+      return;
+    }
 
     const pc = new RTCPeerConnection({ iceServers: CFG.iceServers || [] });
     r.pc = pc;
+
+    pc.oniceconnectionstatechange = () => {
+      if (activeRecv !== r || r.mode === 'relay' || r.mode === 'relay-pending') return;
+      if (['failed', 'closed'].includes(pc.iceConnectionState)) requestRelayFromSender(r);
+    };
 
     pc.onicecandidate = (e) => {
       if (e.candidate && activeRecv === r) {
@@ -1939,20 +2045,25 @@
         const chunkBuf = msg.data instanceof Blob ? await msg.data.arrayBuffer() : msg.data;
         r.currentChunks.push(chunkBuf);
         r.receivedBytes += chunkBuf.byteLength;
+        r.lastProgressAt = Date.now();
         const pct = r.totalBytes > 0 ? (r.receivedBytes / r.totalBytes) * 100 : 100;
         setRecvProgress(pct, r.receivedBytes, r.totalBytes, tr('status_receiving_p2p'), tr('channel_p2p'));
       };
     };
 
-    await pc.setRemoteDescription(new RTCSessionDescription(ev.payload.sdp));
-    for (const c of r.pendingIce) {
-      await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-    }
-    r.pendingIce = [];
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(ev.payload.sdp));
+      for (const c of r.pendingIce) {
+        await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+      }
+      r.pendingIce = [];
 
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await postSignal(r.from, 'webrtc-answer', r.transferId, { sdp: pc.localDescription });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await postSignal(r.from, 'webrtc-answer', r.transferId, { sdp: pc.localDescription });
+    } catch {
+      requestRelayFromSender(r);
+    }
   };
 
   const onWebRtcAnswer = async (ev) => {
@@ -1983,6 +2094,8 @@
   const onRelayReady = async (ev) => {
     if (!activeRecv || activeRecv.transferId !== ev.transferId || !activeRecv.accepted) return;
     const r = activeRecv;
+    clearInterval(r.stallTimer);
+    r.mode = 'relay';
     try { if (r.dc) r.dc.close(); } catch {}
     try { if (r.pc) r.pc.close(); } catch {}
     r.dc = null;
@@ -1990,7 +2103,11 @@
 
     const session = ev.payload?.session;
     const files = Array.isArray(ev.payload?.files) ? ev.payload.files : [];
-    if (!session || files.length === 0) return;
+    if (!session || files.length === 0) {
+      showToast(tr('err_upload_failed'), 'error');
+      cleanupActiveRecv(0);
+      return;
+    }
 
     setRecvProgress(0, 0, r.totalBytes, tr('status_downloading_relay'), tr('channel_relay'));
 
@@ -2017,6 +2134,8 @@
           const buf = await res.arrayBuffer();
           chunks.push(buf);
           downloaded += buf.byteLength;
+          const pct = r.totalBytes > 0 ? (downloaded / r.totalBytes) * 100 : 100;
+          setRecvProgress(pct, downloaded, r.totalBytes, tr('status_downloading_relay'), tr('channel_relay'));
         }
 
         const blob = new Blob(chunks, { type: fileMeta.type || 'application/octet-stream' });
