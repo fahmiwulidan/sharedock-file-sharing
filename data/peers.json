@@ -1,0 +1,12 @@
+{
+    "peers": {
+        "K4GqsQhg5xXL": {
+            "id": "K4GqsQhg5xXL",
+            "name": "Windows PC",
+            "deviceType": "desktop",
+            "ipHash": "eff8e7ca5066",
+            "joinedAt": 1797749109,
+            "lastSeen": 1797749562
+        }
+    }
+}
